@@ -1,42 +1,5 @@
-// Weekly plan suggestions and the combined grocery list.
-import { kv } from './storage.js';
-import { byCategory, lookup, ingredientsOf, PROTEIN_CATEGORIES } from './mealdb.js';
+// Combined shopping list: merges the same ingredient across recipes and groups it by store section.
 import { parseMeasure, unitKind, WEIGHT_G, VOLUME_ML, formatQty, normalizeName } from './parser.js';
-
-export const DEFAULT_SERVINGS = 4;
-
-export async function getPlan() {
-  return kv.get('plan', { meals: [] });
-}
-export async function savePlan(plan) {
-  await kv.set('plan', plan);
-}
-export async function recipeServings(id) {
-  return kv.get(`servings:${id}`, DEFAULT_SERVINGS);
-}
-
-function shuffle(a) {
-  const arr = a.slice();
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-// Picks meals from the protein-heavy categories. Recipes you've already
-// analyzed are ranked by protein per 100 kcal, best first.
-export async function suggestMeals(count = 6, exclude = []) {
-  const lists = await Promise.all(PROTEIN_CATEGORIES.map((c) => byCategory(c).catch(() => [])));
-  const pool = lists.flat().filter((m) => !exclude.includes(m.idMeal));
-  const picked = shuffle(pool).slice(0, count);
-  const withScore = await Promise.all(picked.map(async (m) => {
-    const n = await kv.get(`nutri:${m.idMeal}`);
-    const score = n && n.perServing.calories > 0 ? (n.perServing.protein / n.perServing.calories) * 100 : null;
-    return { ...m, nutri: n, score };
-  }));
-  return withScore.sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
-}
 
 const SECTIONS = [
   ['Meat & fish', ['beef', 'chicken', 'pork', 'lamb', 'mutton', 'goat', 'turkey', 'duck', 'bacon', 'sausage', 'ham', 'mince',
@@ -113,16 +76,4 @@ export function aggregate(items) {
     section: s,
     items: sections[s].sort((a, b) => a.name.localeCompare(b.name)),
   }));
-}
-
-export async function groceryList(plan) {
-  const items = [];
-  for (const pm of plan.meals) {
-    const meal = await lookup(pm.id);
-    if (!meal) continue;
-    const base = await recipeServings(pm.id);
-    const factor = pm.servings / base;
-    for (const ing of ingredientsOf(meal)) items.push({ ...ing, factor, recipe: meal.strMeal });
-  }
-  return aggregate(items);
 }

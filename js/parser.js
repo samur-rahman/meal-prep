@@ -1,4 +1,4 @@
-// Turns TheMealDB's free-text measures ("1 1/2 cups", "400g", "2 cloves")
+// Turns free-text measures ("1 1/2 cups", "400g", "2 cloves")
 // into numbers, scales them, and estimates their weight in grams.
 
 const FRACTIONS = {

@@ -1,8 +1,7 @@
 # Meal Prep
 
-A home-screen web app for Android: weekly meal prep, recipe macros, and a daily calorie tracker that warns you when you go over your target.
+A home-screen web app for Android: build your own meal prep recipes with calories worked out from the ingredients, log meals with one tap, and track calories with an alert when you go over your target.
 
-- Recipes: [TheMealDB](https://www.themealdb.com/) (free test key, no sign-up)
 - Nutrition: [USDA FoodData Central](https://fdc.nal.usda.gov/) (free API key)
 - No frameworks, no build step: plain HTML, CSS and JavaScript
 
@@ -41,10 +40,11 @@ Open the folder in VS Code, install the **Live Server** extension, right-click `
 | `js/macros.js` | Calorie and macro targets |
 | `js/budget.js` | Daily total vs target, alerts, weekly summary |
 | `js/notify.js` | Phone notifications |
-| `js/mealdb.js` | TheMealDB recipes |
-| `js/usda.js` | USDA nutrition lookups and recipe macro calculation |
+| `js/usda.js` | USDA food search, portion sizes and nutrients |
 | `js/parser.js` | Turns "1 1/2 cups" into numbers and grams |
-| `js/planner.js` | Meal suggestions and grocery list |
+| `js/recipes.js` | Your recipes: ingredients, totals, saving to My meals, shopping list items |
+| `js/planner.js` | Combines ingredients into the shopping list |
+| `js/mymeals.js` | Saved meal prep ("My meals"): one-tap logging and servings left |
 | `js/lookup.js` | Food lookup in Log food: type "2 eggs", pick a match, calories fill in |
 | `js/ui.js` | Charts, pop-ups and small helpers |
 
@@ -59,5 +59,5 @@ Open the folder in VS Code, install the **Live Server** extension, right-click `
 
 - Your data lives only on your phone. Use **Profile > Export backup** now and then.
 - The over-target alert fires when you log food, which is when it matters. The "daily summary" appears in the app after the time you choose, since a web app can't schedule notifications while it's closed.
-- Recipe macros are estimates: amounts like "1 large onion" are converted using USDA portion sizes, and anything the app can't match is flagged so you can fix it with **Change**.
+- Calories are estimates: amounts like "1 large onion" are converted using USDA portion sizes. If USDA has no match, type the calories in yourself.
 - Not medical advice.

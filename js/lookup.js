@@ -76,7 +76,7 @@ export async function attachLookup(sheet, form) {
   const amount = sheet.querySelector('#f-amount');
   const nameInput = form.name;
   const key = String(await kv.get('usdaKey', '')).trim();
-  const reset = () => { box.innerHTML = ''; amount.hidden = true; amount.innerHTML = ''; };
+  const reset = () => { box.innerHTML = ''; amount.hidden = true; amount.innerHTML = ''; delete form.dataset.picked; };
   if (!key) {
     box.innerHTML = '<p class="muted small">Tip: add your free USDA key in Profile and calories will fill in automatically.</p>';
     return { reset: () => {} };
@@ -105,14 +105,14 @@ export async function attachLookup(sheet, form) {
             <span class="muted small">${fmt(r.per100.kcal)} kcal / 100 g</span>
           </button>`).join('')}</div>`;
       box.querySelectorAll('[data-pick]').forEach((b) => {
-        b.onclick = () => pick(results[Number(b.dataset.pick)], parsed);
+        b.onclick = () => pick(results[Number(b.dataset.pick)], parsed, query);
       });
     } catch (e) {
       if (my === token) box.innerHTML = `<p class="small" style="color:var(--red)">${esc(e.message)}</p>`;
     }
   }
 
-  async function pick(food, parsed) {
+  async function pick(food, parsed, query) {
     ++token;
     box.innerHTML = `<p class="small" style="margin-top:8px">✓ ${esc(food.description)}
       <button type="button" class="ghost small" id="f-unpick">Change</button></p>`;
@@ -144,6 +144,11 @@ export async function attachLookup(sheet, form) {
       form.fat.value = Math.round(n.fat * f);
       form.servings.value = 1;
       nameInput.value = `${shortName(food.description)} (${qty.value} ${u.label})`;
+      // Remembered for recipes and the shopping list.
+      form.dataset.picked = JSON.stringify({
+        fdcId: food.fdcId, description: food.description, grams, query,
+        amount: ['g', 'oz'].includes(u.label) ? `${qty.value} ${u.label}` : `${qty.value} ${u.label.replace(/\s*\(.*\)\s*$/, '')}`,
+      });
       amount.querySelector('#f-grams').textContent = `${fmt(grams)} g · numbers filled in below, edit if needed`;
       form.dispatchEvent(new Event('input'));
     };
@@ -155,11 +160,16 @@ export async function attachLookup(sheet, form) {
   nameInput.addEventListener('input', (e) => {
     if (e.target !== nameInput) return;
     amount.hidden = true;
+    delete form.dataset.picked;
     clearTimeout(timer);
     const text = nameInput.value.trim();
     if (text.length < 2) { box.innerHTML = ''; return; }
     timer = setTimeout(() => run(text), 450);
   });
+
+  // If you started typing before the lookup was ready, search now.
+  const typed = nameInput.value.trim();
+  if (typed.length >= 2 && nameInput.value !== nameInput.defaultValue) run(typed);
 
   return { reset };
 }

@@ -3,11 +3,11 @@ import { db, kv, dateKey, addDays, parseDateKey, uid, exportAll, importAll, requ
 import { ACTIVITY, calcTargets, isProfileComplete } from './macros.js';
 import { MEALS, totals, status, wouldGoOver, overText, defaultMealFor, weekSummary, summaryText, fmt } from './budget.js';
 import * as notifs from './notify.js';
-import { categories, byCategory, search, lookup, ingredientsOf } from './mealdb.js';
-import { analyzeRecipe, searchFoods, setMatch, suggestedQuery } from './usda.js';
-import { scaleMeasure } from './parser.js';
+import { parseMeasure } from './parser.js';
 import { attachLookup } from './lookup.js';
-import { getPlan, savePlan, recipeServings, suggestMeals, groceryList } from './planner.js';
+import { listMeals, getMeal, newMeal, roundPer, saveMeal, deleteMeal, useServings, restock, leftText } from './mymeals.js';
+import { listRecipes, getRecipe, blankRecipe, recipeTotals, saveRecipe, deleteRecipe, toggleShop, groceryItems } from './recipes.js';
+import { aggregate } from './planner.js';
 import { $, esc, toast, openModal, closeModal, dismissModal, choose, ring, macroBar, barChart, lineChart } from './ui.js';
 
 const view = $('#view');
@@ -15,17 +15,13 @@ const state = {
   profile: null,
   targets: null,
   route: { name: 'today', arg: null },
-  recipeCat: 'Beef',
-  recipeQuery: '',
-  want: {},          // servings you want to cook, per recipe
-  analysis: {},      // latest ingredient breakdown, per recipe
-  suggestions: null,
+  draft: null,       // recipe being edited
   installEvent: null,
 };
 let renderToken = 0;
 
 const TITLES = {
-  today: 'Today', recipes: 'Recipes', recipe: 'Recipe', plan: 'This week',
+  today: 'Today', recipes: 'My recipes', 'recipe-edit': 'Recipe', plan: 'This week',
   grocery: 'Grocery list', progress: 'Progress', profile: 'Profile & settings',
 };
 const MEAL_LABEL = { breakfast: 'Breakfast', lunch: 'Lunch', dinner: 'Dinner', snack: 'Snacks' };
@@ -78,11 +74,11 @@ async function start() {
 async function route() {
   const [name = 'today', arg = null] = location.hash.slice(1).split('/');
   state.route = { name, arg };
-  const tab = name === 'recipe' ? 'recipes' : name === 'grocery' ? 'plan' : name;
+  const tab = name === 'recipe-edit' ? 'recipes' : name === 'grocery' ? 'plan' : name;
   document.querySelectorAll('.tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
   $('#title').textContent = TITLES[name] || 'Meal Prep';
   const token = ++renderToken;
-  const screens = { today, recipes, recipe, plan, grocery, progress, profile };
+  const screens = { today, recipes, 'recipe-edit': recipeEditor, plan, grocery, progress, profile };
   try {
     const html = await (screens[name] || today)(arg);
     if (token !== renderToken) return;
@@ -219,7 +215,21 @@ async function today(arg) {
       </div>
     </div>
     <button class="block" data-action="add-food">+ Log food</button>
+    ${await myMealsCard(date)}
     <div class="card">${groups}</div>`;
+}
+
+async function myMealsCard() {
+  const mine = await listMeals();
+  if (!mine.length) return '';
+  return `<div class="card">
+    <div class="spread"><h3>My meal prep</h3><a class="small" href="#plan">Manage</a></div>
+    ${mine.map((m) => `<div class="entry">
+      <div class="grow"><div>${esc(m.name)}</div>
+        <div class="muted small">${m.meal ? `${MEAL_LABEL[m.meal]} · ` : ''}${fmt(m.per.calories)} kcal · ${fmt(m.per.protein)} g protein${m.batch ? ` · ${leftText(m)}` : ''}</div></div>
+      <button class="small" data-action="log-mine" data-id="${esc(m.id)}">Log</button>
+    </div>`).join('')}
+  </div>`;
 }
 
 async function recentFoods() {
@@ -241,10 +251,13 @@ async function recentFoods() {
 async function openAddFood({ meal, prefill, date } = {}) {
   const day = date || (state.route.name === 'today' && state.route.arg) || dateKey();
   const recents = prefill ? [] : await recentFoods();
+  const mine = prefill ? [] : await listMeals();
+  let chosenMine = null;
   const p = prefill || {};
   const num = (v) => (v == null ? '' : Math.round(v));
   const sheet = openModal(`
     <h2>Log food</h2>
+    ${mine.length ? `<label>My meals</label><div class="chips">${mine.map((m, i) => `<button type="button" class="chip" data-mine="${i}">${esc(m.name)}</button>`).join('')}</div>` : ''}
     ${recents.length ? `<label>Recent</label><div class="chips">${recents.map((r, i) => `<button type="button" class="chip" data-recent="${i}">${esc(r.name)}</button>`).join('')}</div>` : ''}
     <form id="food-form">
       <label for="f-name">What did you eat?</label>
@@ -265,6 +278,13 @@ async function openAddFood({ meal, prefill, date } = {}) {
         <div><label for="f-f">Fat</label><input id="f-f" name="fat" type="number" inputmode="decimal" min="0" value="${num(p.fat)}"></div>
       </div>
       <p class="muted small" id="f-total"></p>
+      <div id="f-save-row"><label style="display:flex;align-items:center;gap:10px;color:var(--text);margin-top:12px">
+        <input type="checkbox" name="saveMine" style="width:22px;height:22px;flex:none;accent-color:var(--brand)" ${p.saveMine ? 'checked' : ''}>
+        <span>Save to <b>My meals</b> for one-tap logging</span></label></div>
+      <div id="f-batch" ${p.saveMine ? '' : 'hidden'}>
+        <label for="f-batch-n">Servings in this batch (optional, to count down what's left)</label>
+        <input id="f-batch-n" name="batch" type="number" inputmode="numeric" min="1" placeholder="e.g. 10" value="${esc(p.batch || '')}">
+      </div>
       <div class="actions">
         <button type="button" class="secondary" id="f-cancel">Cancel</button>
         <button type="submit">Log it</button>
@@ -279,6 +299,20 @@ async function openAddFood({ meal, prefill, date } = {}) {
   form.addEventListener('input', updateTotal);
   updateTotal();
   const foodLookup = prefill ? { reset: () => {} } : await attachLookup(sheet, form);
+  form.saveMine.addEventListener('change', () => { sheet.querySelector('#f-batch').hidden = !form.saveMine.checked; });
+  sheet.querySelectorAll('[data-mine]').forEach((b) => {
+    b.onclick = () => {
+      foodLookup.reset();
+      chosenMine = mine[Number(b.dataset.mine)];
+      form.name.value = chosenMine.name;
+      for (const k of ['calories', 'protein', 'carbs', 'fat']) form[k].value = Math.round(chosenMine.per[k]);
+      form.servings.value = 1;
+      form.saveMine.checked = false;
+      sheet.querySelector('#f-save-row').hidden = true;
+      sheet.querySelector('#f-batch').hidden = true;
+      form.dispatchEvent(new Event('input'));
+    };
+  });
   sheet.querySelectorAll('[data-recent]').forEach((b) => {
     b.onclick = () => {
       foodLookup.reset();
@@ -300,8 +334,22 @@ async function openAddFood({ meal, prefill, date } = {}) {
       date: day, meal: form.meal.value, name: form.name.value.trim(), servings: sv,
       calories: per('calories'), protein: per('protein'), carbs: per('carbs'), fat: per('fat'),
     };
+    if (chosenMine && chosenMine.name === entry.name) entry.myMealId = chosenMine.id;
+    if (form.saveMine.checked) {
+      const one = (k) => Number(form[k].value) || 0;
+      const m = await saveMeal(newMeal({
+        name: entry.name,
+        per: { calories: one('calories'), protein: one('protein'), carbs: one('carbs'), fat: one('fat') },
+        batch: form.batch.value,
+      }));
+      entry.myMealId = m.id;
+      toast(`Saved ${m.name} to My meals`);
+    }
     closeModal();
-    if (await logEntry(entry) && state.route.name === 'today') rerender();
+    if (await logEntry(entry)) {
+      if (entry.myMealId) await useServings(entry.myMealId, entry.servings);
+      if (['today', 'plan'].includes(state.route.name)) rerender();
+    }
   };
   setTimeout(() => (prefill ? form.servings : form.name).focus(), 50);
 }
@@ -336,215 +384,182 @@ async function logEntry(entry) {
   return true;
 }
 
-// ---------- Recipes ----------
+// ---------- My recipes ----------
 
 async function recipes() {
-  let cats = [];
-  try { cats = await categories(); } catch (e) { return `<div class="banner red">${esc(e.message)}</div>`; }
-  const q = state.recipeQuery;
-  let list = [];
-  let error = '';
-  try { list = q ? await search(q) : await byCategory(state.recipeCat); } catch (e) { error = e.message; }
+  const list = await listRecipes();
+  const T = state.targets;
+  const shopCount = list.filter((r) => r.shop).length;
   return `
-    <form data-form="search" class="row">
-      <input name="q" type="search" placeholder="Search recipes, e.g. keema" value="${esc(q)}" class="grow">
-      <button type="submit">Search</button>
-    </form>
-    <div class="chips" style="margin:12px 0">
-      ${cats.map((c) => `<button class="chip ${!q && c === state.recipeCat ? 'active' : ''}" data-action="cat" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}
-    </div>
-    ${error ? `<div class="banner red">${esc(error)}</div>` : ''}
-    ${q ? `<p class="muted small">${list.length} result${list.length === 1 ? '' : 's'} for “${esc(q)}” · <a href="#recipes" data-action="clear-search">clear</a></p>` : ''}
-    ${list.length ? `<div class="grid-cards">${list.map((m) => `
-      <a class="rcard" href="#recipe/${esc(m.idMeal)}">
-        <img src="${esc(m.strMealThumb)}/preview" alt="" loading="lazy">
-        <div class="t">${esc(m.strMeal)}</div>
-      </a>`).join('')}</div>` : (error ? '' : '<p class="empty">No recipes found.</p>')}`;
+    <button class="block" data-action="new-recipe">+ New recipe</button>
+    ${shopCount ? `<a class="btn secondary block" style="margin-top:10px" href="#grocery">Shopping list (${shopCount} recipe${shopCount > 1 ? 's' : ''})</a>` : ''}
+    ${list.length ? list.map((r) => {
+    const { perServing: ps } = recipeTotals(r);
+    return `<div class="card">
+        <a href="#recipe-edit/${esc(r.id)}" style="color:var(--text);text-decoration:none;display:block">
+          <div class="spread"><b>${esc(r.name)}</b><span class="tag">${MEAL_LABEL[r.meal] || ''}</span></div>
+          <div class="muted small">${r.servings} serving${r.servings > 1 ? 's' : ''} · ${r.ingredients.length} ingredient${r.ingredients.length === 1 ? '' : 's'}</div>
+          <div class="small" style="margin-top:4px">Per serving: <b>${fmt(ps.calories)} kcal</b> · P ${fmt(ps.protein)} g · C ${fmt(ps.carbs)} g · F ${fmt(ps.fat)} g${T ? ` · ${Math.round((ps.calories / T.calories) * 100)}% of your day` : ''}</div>
+        </a>
+        <div class="row wrap" style="margin-top:10px;gap:6px">
+          <a class="btn small secondary" href="#recipe-edit/${esc(r.id)}">Edit</a>
+          <button class="small ${r.shop ? '' : 'secondary'}" data-action="shop-toggle" data-id="${esc(r.id)}">${r.shop ? '✓ On shopping list' : 'Add to shopping list'}</button>
+        </div>
+      </div>`;
+  }).join('') : '<p class="empty">No recipes yet. Tap <b>+ New recipe</b>, add your ingredients, and the app works out the calories.</p>'}`;
 }
 
-async function recipe(id) {
-  const meal = await lookup(id);
-  if (!meal) return '<p class="empty">Recipe not found.</p>';
-  const base = await recipeServings(id);
-  const want = state.want[id] || base;
-  const factor = want / base;
-  const nutri = await kv.get(`nutri:${id}`);
-  const s = await settings();
+async function recipeEditor(id) {
+  if (!state.draft || state.draft.id !== id) {
+    const existing = id ? await getRecipe(id) : null;
+    if (!existing) return '<p class="empty">Recipe not found. <a href="#recipes">Back to My recipes</a></p>';
+    state.draft = structuredClone(existing);
+  }
+  const d = state.draft;
   const T = state.targets;
-  const analysis = state.analysis[id];
-  const plan = await getPlan();
-  const inPlan = plan.meals.some((m) => m.id === id);
+  const { total, perServing: ps } = recipeTotals(d);
+  const manualCount = d.ingredients.filter((i) => i.manual).length;
+  return `
+    <div class="card">
+      <label for="r-name" style="margin-top:0">Recipe name</label>
+      <input id="r-name" data-draft="name" value="${esc(d.name)}" placeholder="e.g. Beef keema">
+      <div class="grid2">
+        <div><label for="r-meal">Save as</label>
+          <select id="r-meal" data-draft="meal">${MEALS.map((m) => `<option value="${m}" ${m === d.meal ? 'selected' : ''}>${MEAL_LABEL[m]}</option>`).join('')}</select></div>
+        <div><label for="r-serv">Servings this makes</label>
+          <input id="r-serv" data-draft="servings" type="number" inputmode="numeric" min="1" value="${esc(d.servings)}"></div>
+      </div>
+    </div>
 
-  let nutriHtml;
-  if (nutri) {
-    const ps = nutri.perServing;
-    const pctCal = T ? Math.round((ps.calories / T.calories) * 100) : null;
-    const pctPro = T ? Math.round((ps.protein / T.protein) * 100) : null;
-    nutriHtml = `
-      <div class="macro-tiles">
+    <div class="card">
+      <div class="spread"><h3>Ingredients</h3><button class="small" data-action="add-ing">+ Add</button></div>
+      ${d.ingredients.length ? d.ingredients.map((ing) => `<div class="ing">
+        <div class="grow"><div>${esc(ing.manual ? ing.name : [ing.amount, ing.shopName].filter(Boolean).join(' ') || ing.name)}</div>
+          <div class="muted small">${ing.manual ? '<span class="tag">entered by hand</span>' : esc(ing.description || '')}${ing.grams ? ` · ${fmt(ing.grams)} g` : ''}</div></div>
+        <div class="qty"><b style="color:var(--text)">${fmt(ing.calories)} kcal</b><div class="small">P ${fmt(ing.protein)} g</div>
+          <div class="row" style="gap:0;justify-content:flex-end">
+            <button class="ghost small" data-action="edit-ing" data-id="${esc(ing.id)}">Edit</button>
+            <button class="danger small" data-action="del-ing" data-id="${esc(ing.id)}" aria-label="Remove ${esc(ing.name)}">✕</button></div></div>
+      </div>`).join('') : '<p class="muted small" style="margin-top:8px">Add each ingredient with its amount, like "500 g ground beef" or "2 cups cooked rice". The calories fill in from USDA, or you can type them in.</p>'}
+    </div>
+
+    <div class="card">
+      <h3>Calories &amp; macros per serving</h3>
+      <div class="macro-tiles" style="margin-top:10px">
         <div><b>${fmt(ps.calories)}</b><span class="small muted">kcal</span></div>
         <div><b>${fmt(ps.protein)}g</b><span class="small muted">protein</span></div>
         <div><b>${fmt(ps.carbs)}g</b><span class="small muted">carbs</span></div>
         <div><b>${fmt(ps.fat)}g</b><span class="small muted">fat</span></div>
       </div>
-      ${T ? `<p class="small" style="margin-top:10px">One serving is <b>${pctCal}%</b> of your daily calories and <b>${pctPro}%</b> of your protein.</p>` : ''}
-      ${nutri.unmatched ? `<p class="small" style="color:var(--amber)">${nutri.unmatched} ingredient${nutri.unmatched > 1 ? 's' : ''} couldn't be counted, so the real numbers are a bit higher. Tap <b>Check ingredients</b> to fix.</p>` : ''}
-      <button class="secondary small" data-action="analyze" style="margin-top:6px">${analysis ? 'Recalculate' : 'Check ingredients'}</button>`;
-  } else if (!s.usdaKey) {
-    nutriHtml = `<p class="small muted">Add your free USDA API key in <a href="#profile">Profile</a> to calculate this recipe's calories and macros.</p>`;
-  } else {
-    nutriHtml = `<p class="small muted">Not calculated yet. This looks up every ingredient in the USDA database.</p>
-      <button data-action="analyze">Calculate calories & macros</button>`;
-  }
-
-  const statusTag = (it) => ({
-    ok: '',
-    approx: '<span class="tag warn">estimated amount</span>',
-    unmatched: `<span class="tag bad">${it.reason === 'amount' ? 'unknown amount' : 'not found'}</span>`,
-    skipped: '<span class="tag">no calories</span>',
-    vague: '<span class="tag">not counted</span>',
-  }[it.status] || '');
-
-  const breakdown = analysis ? `
-    <h3 style="margin-top:14px">Ingredient breakdown (whole recipe)</h3>
-    ${analysis.items.map((it) => `<div class="ing">
-      <div class="grow"><div>${esc(it.name)} <span class="muted small">${esc(it.measure)}</span> ${statusTag(it)}</div>
-        ${it.match ? `<div class="muted small">${esc(it.match.description)}${it.grams ? ` · ${fmt(it.grams)} g` : ''}</div>` : ''}</div>
-      <div class="qty">${it.calories != null ? `${fmt(it.calories)} kcal` : ''}
-        ${['ok', 'approx', 'unmatched'].includes(it.status) ? `<div><button class="ghost small" data-action="fix" data-name="${esc(it.name)}">${it.match ? 'Change' : 'Find'}</button></div>` : ''}</div>
-    </div>`).join('')}` : '';
-
-  return `
-    <img class="hero" src="${esc(meal.strMealThumb)}" alt="">
-    <h2 style="margin-top:14px;font-size:1.3rem">${esc(meal.strMeal)}</h2>
-    <p class="muted small">${esc([meal.strCategory, meal.strArea].filter(Boolean).join(' · '))}</p>
-
-    <div class="card">
-      <div class="spread"><h3>Calories & macros per serving</h3></div>
-      <div style="margin-top:10px" id="nutri">${nutriHtml}</div>
-      ${breakdown}
+      <p class="small" style="margin-top:10px">Whole batch: ${fmt(total.calories)} kcal · P ${fmt(total.protein)} g · C ${fmt(total.carbs)} g · F ${fmt(total.fat)} g.
+        ${T && ps.calories ? ` One serving is ${Math.round((ps.calories / T.calories) * 100)}% of your daily calories and ${Math.round((ps.protein / T.protein) * 100)}% of your protein.` : ''}</p>
+      ${manualCount ? `<p class="muted small">${manualCount} ingredient${manualCount > 1 ? 's' : ''} entered by hand.</p>` : ''}
     </div>
 
-    <div class="row" style="gap:10px">
-      <button class="grow" data-action="log-serving">Log a serving</button>
-      <button class="grow secondary" data-action="add-plan">${inPlan ? 'Update plan' : 'Add to this week'}</button>
-    </div>
+    <label for="r-notes">Notes (optional)</label>
+    <textarea id="r-notes" data-draft="notes" rows="3" placeholder="Method, cooking tips…">${esc(d.notes || '')}</textarea>
 
-    <div class="card">
-      <div class="spread">
-        <h3>Ingredients</h3>
-        <div class="stepper"><button data-action="want" data-delta="-1" aria-label="Fewer servings">−</button>
-          <output>${want}</output><button data-action="want" data-delta="1" aria-label="More servings">+</button></div>
-      </div>
-      <p class="muted small">Amounts for ${want} serving${want > 1 ? 's' : ''}.
-        Original recipe serves
-        <span class="stepper" style="vertical-align:middle"><button data-action="base" data-delta="-1" aria-label="Original serves fewer">−</button>
-        <output>${base}</output><button data-action="base" data-delta="1" aria-label="Original serves more">+</button></span></p>
-      ${ingredientsOf(meal).map((ing) => `<div class="ing"><span>${esc(ing.name)}</span><span class="qty">${esc(scaleMeasure(ing.measure, factor))}</span></div>`).join('')}
+    <div class="row" style="margin-top:14px">
+      <button class="grow" data-action="save-recipe">Save recipe</button>
+      <button class="secondary" data-action="cancel-recipe">Cancel</button>
     </div>
-
-    <div class="card">
-      <h3>Method</h3>
-      <p class="instructions">${esc(meal.strInstructions)}</p>
-      ${meal.strYoutube ? `<p><a href="${esc(meal.strYoutube)}" target="_blank" rel="noopener">Watch on YouTube</a></p>` : ''}
-      ${meal.strSource ? `<p class="small"><a href="${esc(meal.strSource)}" target="_blank" rel="noopener">Original recipe source</a></p>` : ''}
-    </div>
-    <p class="muted small center">Recipe from TheMealDB · nutrition from USDA FoodData Central</p>`;
+    <p class="muted small">Saving adds it to <b>My meals</b> as ${MEAL_LABEL[d.meal]}, so you can log a serving with one tap on Today.</p>
+    ${d.isNew ? '' : '<button class="danger" data-action="del-recipe" style="margin-top:6px">Delete recipe</button>'}`;
 }
 
-async function runAnalysis(id) {
-  const meal = await lookup(id);
-  const base = await recipeServings(id);
-  const box = $('#nutri');
-  try {
-    const result = await analyzeRecipe(meal, base, (i, n, name) => {
-      if (box) box.innerHTML = `<span class="spinner"></span> Looking up ${esc(name)} (${i} of ${n})…`;
-    });
-    state.analysis[id] = result;
-  } catch (e) {
-    toast(e.message);
-  }
-  if (state.route.name === 'recipe' && state.route.arg === id) rerender();
-}
-
-async function openFixMatch(id, name) {
+async function openIngredient(existing) {
+  const v = existing || {};
+  const num = (x) => (x == null || x === '' ? '' : Math.round(x));
   const sheet = openModal(`
-    <h2>Match “${esc(name)}”</h2>
-    <p class="muted small">Pick the USDA food that best matches this ingredient. Values are per 100 g.</p>
-    <form id="fix-form" class="row"><input name="q" class="grow" value="${esc(suggestedQuery(name))}"><button type="submit">Search</button></form>
-    <div id="fix-results" style="margin-top:10px"></div>
-    <div class="actions"><button type="button" class="secondary" id="fix-close">Close</button></div>`);
-  const results = sheet.querySelector('#fix-results');
-  const doSearch = async (q) => {
-    results.innerHTML = '<span class="spinner"></span>';
-    try {
-      const list = await searchFoods(q);
-      if (!list.length) { results.innerHTML = '<p class="muted">No matches. Try simpler words, like "beef ground".</p>'; return; }
-      results.innerHTML = list.map((r, i) => `<button type="button" class="secondary block" style="justify-content:space-between;margin:6px 0;text-align:left" data-pick="${i}">
-        <span class="grow">${esc(r.description)}<br><span class="muted small">${esc(r.dataType)}</span></span>
-        <span class="small">${fmt(r.per100.kcal)} kcal<br>P ${fmt(r.per100.protein)} g</span></button>`).join('');
-      results.querySelectorAll('[data-pick]').forEach((b) => {
-        b.onclick = async () => {
-          await setMatch(name, list[Number(b.dataset.pick)]);
-          closeModal();
-          toast('Match saved');
-          runAnalysis(id);
-        };
-      });
-    } catch (e) { results.innerHTML = `<p style="color:var(--red)">${esc(e.message)}</p>`; }
+    <h2>${existing ? 'Edit ingredient' : 'Add ingredient'}</h2>
+    <form id="food-form">
+      <label for="f-name">Ingredient and amount</label>
+      <input id="f-name" name="name" required autocomplete="off" value="${esc(v.name || '')}" placeholder="e.g. 500 g ground beef">
+      <div id="f-lookup"></div>
+      <div id="f-amount" hidden></div>
+      <input type="hidden" name="servings" value="1">
+      <p class="muted small" style="margin-top:12px">Calories and macros for this amount. They fill in when you pick a match, or type them in yourself:</p>
+      <div class="grid4">
+        <div><label for="f-cal">kcal</label><input id="f-cal" name="calories" type="number" inputmode="decimal" min="0" step="any" required value="${num(v.calories)}"></div>
+        <div><label for="f-p">Protein</label><input id="f-p" name="protein" type="number" inputmode="decimal" min="0" step="any" value="${num(v.protein)}"></div>
+        <div><label for="f-c">Carbs</label><input id="f-c" name="carbs" type="number" inputmode="decimal" min="0" step="any" value="${num(v.carbs)}"></div>
+        <div><label for="f-f">Fat</label><input id="f-f" name="fat" type="number" inputmode="decimal" min="0" step="any" value="${num(v.fat)}"></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="secondary" id="f-cancel">Cancel</button>
+        <button type="submit">${existing ? 'Save' : 'Add'}</button>
+      </div>
+    </form>`);
+  const form = sheet.querySelector('#food-form');
+  if (existing && !existing.manual) {
+    form.dataset.picked = JSON.stringify({
+      fdcId: existing.fdcId, description: existing.description, grams: existing.grams,
+      amount: existing.amount, query: existing.shopName,
+    });
+  }
+  await attachLookup(sheet, form);
+  sheet.querySelector('#f-cancel').onclick = closeModal;
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const picked = form.dataset.picked ? JSON.parse(form.dataset.picked) : null;
+    const name = form.name.value.trim();
+    const n = (k) => Number(form[k].value) || 0;
+    let ing;
+    if (picked) {
+      ing = {
+        name, shopName: picked.query || name, amount: picked.amount || '', grams: picked.grams,
+        fdcId: picked.fdcId, description: picked.description, manual: false,
+      };
+    } else {
+      const pm = parseMeasure(name);
+      ing = {
+        name,
+        shopName: pm.qty != null ? (pm.rest || name) : name,
+        amount: pm.qty != null ? [pm.qty, pm.unit].filter(Boolean).join(' ') : '',
+        grams: null, fdcId: null, description: '', manual: true,
+      };
+    }
+    Object.assign(ing, { calories: n('calories'), protein: n('protein'), carbs: n('carbs'), fat: n('fat') });
+    const list = state.draft.ingredients;
+    if (existing) {
+      ing.id = existing.id;
+      list[list.findIndex((x) => x.id === existing.id)] = ing;
+    } else {
+      ing.id = uid();
+      list.push(ing);
+    }
+    closeModal();
+    rerender();
   };
-  sheet.querySelector('#fix-form').onsubmit = (e) => { e.preventDefault(); doSearch(e.target.q.value); };
-  sheet.querySelector('#fix-close').onclick = closeModal;
-  doSearch(suggestedQuery(name));
+  setTimeout(() => form.name.focus(), 50);
 }
 
-// ---------- Plan & grocery ----------
+// ---------- This week & shopping list ----------
 
 async function plan() {
-  const p = await getPlan();
-  const rows = await Promise.all(p.meals.map(async (m) => ({ ...m, nutri: await kv.get(`nutri:${m.id}`) })));
-  const totalServ = rows.reduce((s, m) => s + m.servings, 0);
-  const sugg = state.suggestions;
+  const shop = (await listRecipes()).filter((r) => r.shop);
   return `
+    ${await myMealsManage()}
     <div class="card">
-      <div class="spread"><h3>Meals to prep</h3><span class="muted small">${totalServ} serving${totalServ === 1 ? '' : 's'}</span></div>
-      ${rows.length ? rows.map((m) => `<div class="plan-item">
-        <a href="#recipe/${esc(m.id)}"><img src="${esc(m.thumb)}/preview" alt=""></a>
-        <div class="grow"><a href="#recipe/${esc(m.id)}" style="color:var(--text);text-decoration:none"><b>${esc(m.name)}</b></a>
-          <div class="muted small">${m.nutri ? `${fmt(m.nutri.perServing.calories)} kcal · ${fmt(m.nutri.perServing.protein)} g protein per serving` : 'Macros not calculated yet'}</div>
-          <div class="stepper" style="margin-top:4px"><button data-action="plan-serv" data-id="${esc(m.id)}" data-delta="-1" aria-label="Fewer">−</button>
-            <output>${m.servings}</output><button data-action="plan-serv" data-id="${esc(m.id)}" data-delta="1" aria-label="More">+</button>
-            <span class="muted small">servings</span></div></div>
-        <button class="danger" data-action="plan-remove" data-id="${esc(m.id)}" aria-label="Remove">✕</button>
-      </div>`).join('') : '<p class="empty">No meals yet. Add some from the suggestions below or from Recipes.</p>'}
-      ${rows.length ? `<div class="row" style="margin-top:12px"><a class="btn grow" href="#grocery">Grocery list</a>
-        <button class="secondary" data-action="plan-clear">Clear</button></div>` : ''}
-    </div>
-
-    <div class="spread"><h2>Suggestions</h2>
-      <button class="secondary small" data-action="suggest">${sugg ? 'Shuffle' : 'Suggest meals'}</button></div>
-    <p class="muted small">High-protein picks from beef, chicken, seafood, pork, lamb and goat recipes. Recipes you've calculated are ranked by protein per calorie.</p>
-    ${sugg ? sugg.map((m) => `<div class="plan-item">
-        <a href="#recipe/${esc(m.idMeal)}"><img src="${esc(m.strMealThumb)}/preview" alt=""></a>
-        <div class="grow"><a href="#recipe/${esc(m.idMeal)}" style="color:var(--text);text-decoration:none"><b>${esc(m.strMeal)}</b></a>
-          <div class="muted small">${m.nutri ? `${fmt(m.nutri.perServing.calories)} kcal · ${fmt(m.nutri.perServing.protein)} g protein` : 'Tap to see the recipe'}</div></div>
-        ${p.meals.some((x) => x.id === m.idMeal) ? '<span class="tag">added</span>'
-    : `<button class="small" data-action="plan-add" data-id="${esc(m.idMeal)}" data-name="${esc(m.strMeal)}" data-thumb="${esc(m.strMealThumb)}">Add</button>`}
-      </div>`).join('') : ''}`;
+      <h3>Shopping list</h3>
+      ${shop.length ? `<p class="small">${shop.map((r) => esc(r.name)).join(', ')}</p>
+        <a class="btn block" href="#grocery" style="margin-top:8px">Open shopping list</a>`
+    : '<p class="muted small">On <a href="#recipes">My recipes</a>, tap <b>Add to shopping list</b> on the recipes you\'re cooking this week.</p>'}
+    </div>`;
 }
 
 async function grocery() {
-  const p = await getPlan();
-  if (!p.meals.length) return '<p class="empty">Your plan is empty. Add meals on the Plan tab first.</p>';
-  const sections = await groceryList(p);
+  const shop = (await listRecipes()).filter((r) => r.shop);
+  if (!shop.length) return '<p class="empty">No recipes on your shopping list. On <a href="#recipes">My recipes</a>, tap <b>Add to shopping list</b>.</p>';
+  const sections = aggregate(groceryItems(shop));
   const checked = await kv.get('groceryChecked', {});
-  state.groceryText = sections.map((s) => `${s.section}\n${s.items.map((i) => `- ${i.name}: ${i.amounts.join(' + ')}`).join('\n')}`).join('\n\n');
+  state.groceryText = sections.map((sec) => `${sec.section}\n${sec.items.map((i) => `- ${i.name}${i.amounts.length ? `: ${i.amounts.join(' + ')}` : ''}`).join('\n')}`).join('\n\n');
   return `
-    <p class="muted small">Everything for ${p.meals.map((m) => `${esc(m.name)} (${m.servings})`).join(', ')}.</p>
+    <p class="muted small">Everything for ${shop.map((r) => `${esc(r.name)} (${r.servings} servings)`).join(', ')}.</p>
     <div class="row" style="margin:10px 0"><button class="secondary small" data-action="groc-copy">Copy list</button>
       <button class="secondary small" data-action="groc-uncheck">Uncheck all</button></div>
-    ${sections.map((s) => `<div class="card"><h3>${esc(s.section)}</h3>
-      ${s.items.map((i) => `<label class="check ${checked[i.key] ? 'done' : ''}" style="margin:0;color:var(--text);font-size:1rem">
+    ${sections.map((sec) => `<div class="card"><h3>${esc(sec.section)}</h3>
+      ${sec.items.map((i) => `<label class="check ${checked[i.key] ? 'done' : ''}" style="margin:0;color:var(--text);font-size:1rem">
         <input type="checkbox" data-groc="${esc(i.key)}" ${checked[i.key] ? 'checked' : ''}>
         <span class="grow">${esc(i.name)}</span><span class="muted small" style="text-align:right">${esc(i.amounts.join(' + '))}</span>
       </label>`).join('')}</div>`).join('')}`;
@@ -660,7 +675,7 @@ async function profile() {
 
     <form data-form="usda" class="card">
       <h3>USDA API key</h3>
-      <p class="muted small">Needed to calculate recipe macros. Get one free at <a href="https://fdc.nal.usda.gov/api-key-signup" target="_blank" rel="noopener">fdc.nal.usda.gov</a>. It's saved only on this phone.</p>
+      <p class="muted small">Needed for automatic calories. Get one free at <a href="https://fdc.nal.usda.gov/api-key-signup" target="_blank" rel="noopener">fdc.nal.usda.gov</a>. It's saved only on this phone.</p>
       <div class="row"><input name="key" class="grow" autocomplete="off" spellcheck="false" placeholder="Paste your key" value="${esc(s.usdaKey)}">
         <button type="submit">Save</button></div>
     </form>
@@ -671,10 +686,74 @@ async function profile() {
       <div class="row wrap">
         <button class="small" data-action="export">Export backup</button>
         <label class="btn secondary small" style="margin:0;color:var(--text)">Import backup<input type="file" accept="application/json,.json" data-import hidden></label>
-        <button class="small ghost" data-action="clear-cache">Clear recipe cache</button>
+        <button class="small ghost" data-action="clear-cache">Clear lookup cache</button>
       </div>
     </div>
     <p class="muted small center">Not medical advice. Check with a doctor before a big change in diet.</p>`;
+}
+
+// ---------- My meals ----------
+
+async function myMealsManage() {
+  const mine = await listMeals();
+  return `<div class="card">
+    <div class="spread"><h3>My meals</h3><button class="small secondary" data-action="new-mine">+ New</button></div>
+    <p class="muted small">Your own meal prep with its numbers saved. Log a serving with one tap on the Today screen.</p>
+    ${mine.length ? mine.map((m) => `<div class="entry">
+      <div class="grow"><b>${esc(m.name)}</b> ${m.meal ? `<span class="tag">${MEAL_LABEL[m.meal]}</span>` : ''}
+        <div class="muted small">Per serving: ${fmt(m.per.calories)} kcal · P ${fmt(m.per.protein)} g · C ${fmt(m.per.carbs)} g · F ${fmt(m.per.fat)} g</div>
+        ${m.batch ? `<div class="small">${leftText(m)}</div>` : ''}
+        <div class="row wrap" style="margin-top:6px;gap:6px">
+          ${m.recipeId ? `<a class="btn small secondary" href="#recipe-edit/${esc(m.recipeId)}">Edit recipe</a>` : `<button class="small secondary" data-action="edit-mine" data-id="${esc(m.id)}">Edit</button>`}
+          ${m.batch ? `<button class="small secondary" data-action="restock-mine" data-id="${esc(m.id)}">Cooked a new batch</button>` : ''}
+          <button class="danger small" data-action="del-mine" data-id="${esc(m.id)}">Delete</button>
+        </div></div>
+    </div>`).join('') : '<p class="empty">No saved meals yet. Build one on <a href="#recipes">My recipes</a>, tick <b>Save to My meals</b> when you log food, or tap <b>+ New</b>.</p>'}
+  </div>`;
+}
+
+function openEditMine(m) {
+  const isNew = !m;
+  const v = m || { name: '', per: { calories: '', protein: '', carbs: '', fat: '' }, batch: '', left: '' };
+  const sheet = openModal(`
+    <h2>${isNew ? 'New saved meal' : 'Edit saved meal'}</h2>
+    <form id="mine-form">
+      <label for="m-name">Name</label>
+      <input id="m-name" name="name" required value="${esc(v.name)}" placeholder="e.g. Beef keema, rice and green beans">
+      <label for="m-meal">Meal</label>
+      <select id="m-meal" name="meal">${MEALS.map((x) => `<option value="${x}" ${x === (v.meal || 'lunch') ? 'selected' : ''}>${MEAL_LABEL[x]}</option>`).join('')}</select>
+      <p class="muted small" style="margin-top:12px">Amounts for one serving:</p>
+      <div class="grid4">
+        <div><label for="m-cal">kcal</label><input id="m-cal" name="calories" type="number" inputmode="decimal" min="0" required value="${esc(v.per.calories)}"></div>
+        <div><label for="m-p">Protein</label><input id="m-p" name="protein" type="number" inputmode="decimal" min="0" value="${esc(v.per.protein)}"></div>
+        <div><label for="m-c">Carbs</label><input id="m-c" name="carbs" type="number" inputmode="decimal" min="0" value="${esc(v.per.carbs)}"></div>
+        <div><label for="m-f">Fat</label><input id="m-f" name="fat" type="number" inputmode="decimal" min="0" value="${esc(v.per.fat)}"></div>
+      </div>
+      <div class="grid2">
+        <div><label for="m-batch">Servings in batch</label><input id="m-batch" name="batch" type="number" inputmode="numeric" min="1" placeholder="optional" value="${esc(v.batch ?? '')}"></div>
+        <div><label for="m-left">Servings left</label><input id="m-left" name="left" type="number" inputmode="decimal" min="0" step="0.5" placeholder="optional" value="${esc(v.left ?? '')}"></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="secondary" id="m-cancel">Cancel</button>
+        <button type="submit">Save</button>
+      </div>
+    </form>`);
+  const form = sheet.querySelector('#mine-form');
+  sheet.querySelector('#m-cancel').onclick = closeModal;
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const batch = Number(form.batch.value) > 0 ? Math.round(Number(form.batch.value)) : null;
+    const leftIn = form.left.value === '' ? null : Number(form.left.value);
+    const per = { calories: form.calories.value, protein: form.protein.value, carbs: form.carbs.value, fat: form.fat.value };
+    const meal = isNew ? newMeal({ name: form.name.value, per, batch }) : { ...m, name: form.name.value.trim(), per: roundPer(per), batch };
+    meal.left = batch ? Math.min(batch, leftIn ?? (isNew ? batch : (m.left ?? batch))) : null;
+    meal.meal = form.meal.value;
+    await saveMeal(meal);
+    closeModal();
+    toast('Saved');
+    rerender();
+  };
+  setTimeout(() => form.name.focus(), 50);
 }
 
 // ---------- events ----------
@@ -689,7 +768,12 @@ async function onClick(e) {
     case 'add-food': openAddFood({ meal: el.dataset.meal }); break;
     case 'del-entry': {
       const ok = await choose('Remove this entry?', '', [{ label: 'Remove', value: true }, { label: 'Cancel', value: false, kind: 'ghost' }]);
-      if (ok) { await db.del('log', el.dataset.id); rerender(); }
+      if (ok) {
+        const entry = await db.get('log', el.dataset.id);
+        await db.del('log', el.dataset.id);
+        if (entry?.myMealId) await useServings(entry.myMealId, -(entry.servings || 1));
+        rerender();
+      }
       break;
     }
     case 'enable-notif': {
@@ -713,86 +797,57 @@ async function onClick(e) {
     }
     case 'hide-install': await kv.set('installHintHidden', true); rerender(); break;
     case 'hide-recap': await kv.set('recapSeen', dateKey()); rerender(); break;
-    case 'cat': state.recipeCat = el.dataset.cat; state.recipeQuery = ''; rerender(); break;
-    case 'clear-search': e.preventDefault(); state.recipeQuery = ''; rerender(); break;
-    case 'want': {
-      const base = await recipeServings(id);
-      state.want[id] = Math.max(1, Math.min(40, (state.want[id] || base) + Number(el.dataset.delta)));
+    case 'log-mine': {
+      const m = await getMeal(el.dataset.id);
+      if (!m) break;
+      const day = (state.route.name === 'today' && state.route.arg) || dateKey();
+      const entry = { date: day, meal: m.meal || defaultMealFor(), name: m.name, servings: 1, ...m.per, myMealId: m.id };
+      if (await logEntry(entry)) { await useServings(m.id, entry.servings); rerender(); }
+      break;
+    }
+    case 'new-mine': openEditMine(null); break;
+    case 'edit-mine': openEditMine(await getMeal(el.dataset.id)); break;
+    case 'restock-mine': await restock(el.dataset.id); toast('Servings reset for the new batch'); rerender(); break;
+    case 'del-mine': {
+      const ok = await choose('Delete this saved meal?', '<p class="muted">Food you already logged stays in your log.</p>',
+        [{ label: 'Delete', value: true }, { label: 'Cancel', value: false, kind: 'ghost' }]);
+      if (ok) { await deleteMeal(el.dataset.id); rerender(); }
+      break;
+    }
+    case 'new-recipe': {
+      state.draft = blankRecipe();
+      location.hash = `#recipe-edit/${state.draft.id}`;
+      break;
+    }
+    case 'add-ing': openIngredient(null); break;
+    case 'edit-ing': openIngredient(state.draft.ingredients.find((x) => x.id === el.dataset.id)); break;
+    case 'del-ing': {
+      state.draft.ingredients = state.draft.ingredients.filter((x) => x.id !== el.dataset.id);
       rerender();
       break;
     }
-    case 'base': {
-      const old = await recipeServings(id);
-      const next = Math.max(1, Math.min(40, old + Number(el.dataset.delta)));
-      await kv.set(`servings:${id}`, next);
-      const n = await kv.get(`nutri:${id}`);
-      if (n) {
-        for (const k of Object.keys(n.perServing)) n.perServing[k] = (n.perServing[k] * old) / next;
-        n.servings = next;
-        await kv.set(`nutri:${id}`, n);
+    case 'save-recipe': {
+      const d = state.draft;
+      for (const k of ['name', 'notes']) {
+        const input = view.querySelector(`[data-draft="${k}"]`);
+        if (input) d[k] = input.value;
       }
-      rerender();
+      if (!d.name.trim()) { toast('Give the recipe a name'); view.querySelector('#r-name')?.focus(); break; }
+      if (!d.ingredients.length) { toast('Add at least one ingredient'); break; }
+      await saveRecipe(d);
+      state.draft = null;
+      toast(`Saved. ${d.name.trim()} is in My meals.`);
+      location.hash = '#recipes';
       break;
     }
-    case 'analyze': runAnalysis(id); break;
-    case 'fix': openFixMatch(id, el.dataset.name); break;
-    case 'log-serving': {
-      const meal = await lookup(id);
-      const n = await kv.get(`nutri:${id}`);
-      if (!n) toast('Calculate macros first, or type the numbers in yourself.');
-      openAddFood({ prefill: { name: meal.strMeal, ...(n ? n.perServing : {}) }, date: dateKey() });
+    case 'cancel-recipe': state.draft = null; location.hash = '#recipes'; break;
+    case 'del-recipe': {
+      const ok = await choose('Delete this recipe?', '<p class="muted">It is also removed from My meals. Food you already logged stays in your log.</p>',
+        [{ label: 'Delete', value: true }, { label: 'Cancel', value: false, kind: 'ghost' }]);
+      if (ok) { await deleteRecipe(state.draft.id); state.draft = null; location.hash = '#recipes'; }
       break;
     }
-    case 'add-plan': {
-      const meal = await lookup(id);
-      const p = await getPlan();
-      const servings = state.want[id] || await recipeServings(id);
-      const existing = p.meals.find((m) => m.id === id);
-      if (existing) existing.servings = servings;
-      else p.meals.push({ id, name: meal.strMeal, thumb: meal.strMealThumb, servings });
-      await savePlan(p);
-      toast(existing ? 'Plan updated' : 'Added to this week');
-      rerender();
-      break;
-    }
-    case 'plan-add': {
-      const p = await getPlan();
-      p.meals.push({ id: el.dataset.id, name: el.dataset.name, thumb: el.dataset.thumb, servings: await recipeServings(el.dataset.id) });
-      await savePlan(p);
-      toast('Added to this week');
-      rerender();
-      break;
-    }
-    case 'plan-serv': {
-      const p = await getPlan();
-      const m = p.meals.find((x) => x.id === el.dataset.id);
-      if (m) m.servings = Math.max(1, Math.min(40, m.servings + Number(el.dataset.delta)));
-      await savePlan(p);
-      rerender();
-      break;
-    }
-    case 'plan-remove': {
-      const p = await getPlan();
-      p.meals = p.meals.filter((x) => x.id !== el.dataset.id);
-      await savePlan(p);
-      rerender();
-      break;
-    }
-    case 'plan-clear': {
-      const ok = await choose('Clear this week\'s plan?', '', [{ label: 'Clear plan', value: true }, { label: 'Cancel', value: false, kind: 'ghost' }]);
-      if (ok) { await savePlan({ meals: [] }); await kv.set('groceryChecked', {}); rerender(); }
-      break;
-    }
-    case 'suggest': {
-      el.disabled = true;
-      el.innerHTML = '<span class="spinner"></span>';
-      try {
-        const p = await getPlan();
-        state.suggestions = await suggestMeals(6, p.meals.map((m) => m.id));
-      } catch (err) { toast(err.message); }
-      rerender();
-      break;
-    }
+    case 'shop-toggle': await toggleShop(el.dataset.id); rerender(); break;
     case 'groc-uncheck': await kv.set('groceryChecked', {}); rerender(); break;
     case 'groc-copy': {
       try { await navigator.clipboard.writeText(state.groceryText || ''); toast('List copied'); } catch { toast('Could not copy'); }
@@ -811,7 +866,7 @@ async function onClick(e) {
       setTimeout(() => URL.revokeObjectURL(link.href), 5000);
       break;
     }
-    case 'clear-cache': await db.clear('cache'); toast('Recipe cache cleared'); break;
+    case 'clear-cache': await db.clear('cache'); toast('Lookup cache cleared'); break;
     default: break;
   }
 }
@@ -822,7 +877,6 @@ async function onSubmit(e) {
   e.preventDefault();
   const f = form.elements;
   switch (form.dataset.form) {
-    case 'search': state.recipeQuery = f.q.value.trim(); rerender(); break;
     case 'profile': {
       const p = {
         sex: f.sex.value,
@@ -859,6 +913,12 @@ async function onSubmit(e) {
 
 async function onChange(e) {
   const t = e.target;
+  if (t.dataset.draft && state.draft) {
+    const k = t.dataset.draft;
+    state.draft[k] = k === 'servings' ? Math.max(1, Math.round(Number(t.value) || 1)) : t.value;
+    if (k === 'servings' || k === 'meal') rerender();
+    return;
+  }
   if (t.dataset.setting) {
     const v = t.dataset.setting === 'nearAt' ? Number(t.value) : t.value;
     await kv.set(t.dataset.setting, v);
