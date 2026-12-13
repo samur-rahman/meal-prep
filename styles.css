@@ -183,3 +183,10 @@ input:focus, select:focus { outline: 2px solid var(--brand); outline-offset: 1px
 .empty { text-align: center; color: var(--muted); padding: 24px 8px; }
 .spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid var(--muted); border-top-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -3px; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* Food lookup in Log food */
+.lookup-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.lookup-item {
+  background: var(--card-2); color: var(--text); border: 1px solid var(--line);
+  justify-content: space-between; text-align: left; font-weight: 500; padding: 10px 12px; gap: 10px;
+}

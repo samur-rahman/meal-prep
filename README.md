@@ -45,6 +45,7 @@ Open the folder in VS Code, install the **Live Server** extension, right-click `
 | `js/usda.js` | USDA nutrition lookups and recipe macro calculation |
 | `js/parser.js` | Turns "1 1/2 cups" into numbers and grams |
 | `js/planner.js` | Meal suggestions and grocery list |
+| `js/lookup.js` | Food lookup in Log food: type "2 eggs", pick a match, calories fill in |
 | `js/ui.js` | Charts, pop-ups and small helpers |
 
 ## How the targets are worked out

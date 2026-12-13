@@ -6,6 +6,7 @@ import * as notifs from './notify.js';
 import { categories, byCategory, search, lookup, ingredientsOf } from './mealdb.js';
 import { analyzeRecipe, searchFoods, setMatch, suggestedQuery } from './usda.js';
 import { scaleMeasure } from './parser.js';
+import { attachLookup } from './lookup.js';
 import { getPlan, savePlan, recipeServings, suggestMeals, groceryList } from './planner.js';
 import { $, esc, toast, openModal, closeModal, dismissModal, choose, ring, macroBar, barChart, lineChart } from './ui.js';
 
@@ -247,7 +248,9 @@ async function openAddFood({ meal, prefill, date } = {}) {
     ${recents.length ? `<label>Recent</label><div class="chips">${recents.map((r, i) => `<button type="button" class="chip" data-recent="${i}">${esc(r.name)}</button>`).join('')}</div>` : ''}
     <form id="food-form">
       <label for="f-name">What did you eat?</label>
-      <input id="f-name" name="name" required value="${esc(p.name || '')}" placeholder="e.g. Beef keema with rice">
+      <input id="f-name" name="name" required autocomplete="off" value="${esc(p.name || '')}" placeholder="e.g. 2 eggs, 150 g chicken breast">
+      <div id="f-lookup"></div>
+      <div id="f-amount" hidden></div>
       <div class="grid2">
         <div><label for="f-meal">Meal</label>
           <select id="f-meal" name="meal">${MEALS.map((m) => `<option value="${m}" ${m === (meal || defaultMealFor()) ? 'selected' : ''}>${MEAL_LABEL[m]}</option>`).join('')}</select></div>
@@ -275,8 +278,10 @@ async function openAddFood({ meal, prefill, date } = {}) {
   };
   form.addEventListener('input', updateTotal);
   updateTotal();
+  const foodLookup = prefill ? { reset: () => {} } : await attachLookup(sheet, form);
   sheet.querySelectorAll('[data-recent]').forEach((b) => {
     b.onclick = () => {
+      foodLookup.reset();
       const r = recents[Number(b.dataset.recent)];
       form.name.value = r.name;
       form.calories.value = Math.round(r.calories);

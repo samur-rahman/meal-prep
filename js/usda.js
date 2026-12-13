@@ -85,16 +85,21 @@ export function nutrientsFrom(food) {
   return { kcal, protein, fat, carbs };
 }
 
-export async function searchFoods(query, key) {
+// types: which USDA databases to search. Recipes use plain ingredients;
+// the Log food lookup also includes everyday dishes (Survey/FNDDS).
+export const INGREDIENT_TYPES = 'Foundation,SR Legacy';
+export const EVERYDAY_TYPES = 'Survey (FNDDS),Foundation,SR Legacy';
+
+export async function searchFoods(query, key, types = INGREDIENT_TYPES) {
   key = key || await getKey();
   const q = query.trim().toLowerCase();
-  const cacheKey = `usda:search:${q}`;
+  const cacheKey = types === INGREDIENT_TYPES ? `usda:search:${q}` : `usda:search:${types}:${q}`;
   const cached = await db.get('cache', cacheKey);
   if (cached) return cached;
   const enc = encodeURIComponent(q);
   let foods = null;
   try {
-    const d = await call(`/foods/search?query=${enc}&pageSize=12&dataType=${encodeURIComponent('Foundation,SR Legacy')}`, key);
+    const d = await call(`/foods/search?query=${enc}&pageSize=12&dataType=${encodeURIComponent(types)}`, key);
     foods = d.foods || [];
   } catch (e) {
     if (e.fatal) throw e;
@@ -116,7 +121,8 @@ export async function searchFoods(query, key) {
 }
 
 export async function getPortions(fdcId, key) {
-  const cacheKey = `usda:portions:${fdcId}`;
+  key = key || await getKey();
+  const cacheKey = `usda:portions2:${fdcId}`;
   const cached = await db.get('cache', cacheKey);
   if (cached) return cached;
   try {
@@ -126,7 +132,8 @@ export async function getPortions(fdcId, key) {
       return {
         grams: Number(p.gramWeight) || 0,
         amount: Number(p.amount) || 1,
-        label: [unit, p.modifier, p.portionDescription].filter(Boolean).join(' '),
+        label: [unit, p.modifier, p.portionDescription]
+          .filter((x) => x && !/^\d+$/.test(String(x).trim())).join(' '),
       };
     }).filter((p) => p.grams > 0);
     await db.put('cache', portions, cacheKey);
