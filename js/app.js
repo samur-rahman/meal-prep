@@ -31,9 +31,24 @@ const DEFAULT_PROFILE = {
 
 // ---------- startup ----------
 
+// Your own targets, used instead of the calculated ones when "Use my own targets" is on.
+const DEFAULT_CUSTOM = { enabled: false, calories: 1900, protein: 130, carbs: 210, fat: 60 };
+
 async function loadProfile() {
   state.profile = await kv.get('profile');
-  state.targets = isProfileComplete(state.profile) ? calcTargets(state.profile) : null;
+  const computed = isProfileComplete(state.profile) ? calcTargets(state.profile) : null;
+  const custom = await kv.get('customTargets', DEFAULT_CUSTOM);
+  state.custom = custom;
+  if (custom.enabled) {
+    const t = { calories: custom.calories, protein: custom.protein, carbs: custom.carbs, fat: custom.fat, custom: true };
+    if (computed) {
+      t.tdee = computed.tdee;
+      t.plannedRate = Math.max(0, ((computed.tdee - custom.calories) * 7) / 3500);
+    }
+    state.targets = t;
+  } else {
+    state.targets = computed;
+  }
 }
 
 async function settings() {
@@ -65,6 +80,7 @@ async function start() {
   view.addEventListener('click', onClick);
   view.addEventListener('submit', onSubmit);
   view.addEventListener('change', onChange);
+  view.addEventListener('input', (e) => { if (e.target.closest('form[data-form="targets"]')) updateTargetsCheck(); });
   await loadProfile();
   requestPersistence();
   if (!location.hash) location.replace(state.targets ? '#today' : '#profile');
@@ -83,6 +99,7 @@ async function route() {
     const html = await (screens[name] || today)(arg);
     if (token !== renderToken) return;
     view.innerHTML = html;
+    if (name === 'profile') updateTargetsCheck();
     window.scrollTo(0, 0);
   } catch (err) {
     console.error(err);
@@ -633,10 +650,27 @@ async function profile() {
         <div><b>${T.carbs}g</b><span class="small muted">carbs</span></div>
         <div><b>${T.fat}g</b><span class="small muted">fat</span></div>
       </div>
-      <p class="small" style="margin-top:10px">Maintenance is about ${fmt(T.tdee)} kcal a day. These targets aim for about <b>${T.plannedRate.toFixed(1)} lb a week</b>.</p>
-      ${!T.onPace && T.neededRate > 0 ? `<p class="small" style="color:var(--amber)">Your goal date needs ${T.neededRate.toFixed(1)} lb a week. To protect muscle and keep your lifts strong, the deficit is capped at 1,000 kcal a day or about 1% of body weight a week, so expect to reach ${p.goalLb} lb around ${etaText}.</p>` : ''}
-      <p class="muted small">Targets update when you log a new weight.</p>
+      ${T.custom ? `<p class="small" style="margin-top:10px">Using <b>your own targets</b>.${T.tdee ? ` Maintenance is about ${fmt(T.tdee)} kcal a day, so ${fmt(T.calories)} kcal aims for about <b>${T.plannedRate.toFixed(1)} lb a week</b>.` : ''}</p>`
+    : `<p class="small" style="margin-top:10px">Maintenance is about ${fmt(T.tdee)} kcal a day. These targets aim for about <b>${T.plannedRate.toFixed(1)} lb a week</b>.</p>`}
+      ${!T.custom && !T.onPace && T.neededRate > 0 ? `<p class="small" style="color:var(--amber)">Your goal date needs ${T.neededRate.toFixed(1)} lb a week. To protect muscle and keep your lifts strong, the deficit is capped at 1,000 kcal a day or about 1% of body weight a week, so expect to reach ${p.goalLb} lb around ${etaText}.</p>` : ''}
+      <p class="muted small">${T.custom ? 'Change them under My own targets below.' : 'Targets update when you log a new weight.'}</p>
     </div>` : '<div class="banner info">Fill in your stats and tap <b>Save</b> to get your daily targets.</div>'}
+
+    <form data-form="targets" class="card">
+      <h3>My own targets</h3>
+      <p class="muted small">Turn this on to use your own daily numbers instead of the calculated ones. Carbs can be left blank to fill the calories that are left.</p>
+      <label style="display:flex;align-items:center;gap:10px;color:var(--text);margin-top:10px">
+        <input type="checkbox" name="enabled" style="width:22px;height:22px;flex:none;accent-color:var(--brand)" ${state.custom?.enabled ? 'checked' : ''}>
+        <span>Use my own targets</span></label>
+      <div class="grid4">
+        <div><label for="t-cal">kcal</label><input id="t-cal" name="calories" type="number" inputmode="numeric" min="1000" max="6000" required value="${esc(state.custom?.calories ?? 1900)}"></div>
+        <div><label for="t-p">Protein</label><input id="t-p" name="protein" type="number" inputmode="numeric" min="0" required value="${esc(state.custom?.protein ?? 130)}"></div>
+        <div><label for="t-c">Carbs</label><input id="t-c" name="carbs" type="number" inputmode="numeric" min="0" placeholder="auto" value="${esc(state.custom?.carbs ?? 210)}"></div>
+        <div><label for="t-f">Fat</label><input id="t-f" name="fat" type="number" inputmode="numeric" min="0" required value="${esc(state.custom?.fat ?? 60)}"></div>
+      </div>
+      <p class="muted small" id="t-check"></p>
+      <button type="submit" class="block" style="margin-top:10px">Save targets</button>
+    </form>
 
     <form data-form="profile" class="card">
       <h3>Your stats</h3>
@@ -895,6 +929,21 @@ async function onSubmit(e) {
       break;
     }
     case 'usda': await kv.set('usdaKey', f.key.value.trim()); toast('Key saved'); break;
+    case 'targets': {
+      const calories = Math.round(Number(f.calories.value));
+      const protein = Math.round(Number(f.protein.value));
+      const fat = Math.round(Number(f.fat.value));
+      let carbs = f.carbs.value === '' ? null : Math.round(Number(f.carbs.value));
+      if (carbs === null) carbs = Math.max(0, Math.round((calories - protein * 4 - fat * 9) / 4 / 5) * 5);
+      await kv.set('customTargets', { enabled: f.enabled.checked, calories, protein, carbs, fat });
+      await loadProfile();
+      const fromMacros = protein * 4 + carbs * 4 + fat * 9;
+      toast(f.enabled.checked
+        ? (Math.abs(fromMacros - calories) > 75 ? `Saved. Note: those macros add up to ${fmt(fromMacros)} kcal.` : 'Your targets are on')
+        : 'Using calculated targets');
+      rerender();
+      break;
+    }
     case 'weight': {
       const lb = Number(f.lb.value);
       if (!lb) break;
@@ -909,6 +958,15 @@ async function onSubmit(e) {
     }
     default: break;
   }
+}
+
+function updateTargetsCheck() {
+  const form = view.querySelector('form[data-form="targets"]');
+  if (!form) return;
+  const n = (k) => Number(form[k].value) || 0;
+  const carbs = form.carbs.value === '' ? Math.max(0, (n('calories') - n('protein') * 4 - n('fat') * 9) / 4) : n('carbs');
+  const kcal = n('protein') * 4 + carbs * 4 + n('fat') * 9;
+  form.querySelector('#t-check').textContent = `Protein, carbs and fat add up to ${fmt(kcal)} kcal${form.carbs.value === '' ? ` (carbs ${fmt(carbs)} g)` : ''}.`;
 }
 
 async function onChange(e) {

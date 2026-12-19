@@ -1,6 +1,6 @@
 // Service worker: makes the app installable, lets it open offline,
 // and shows notifications. Raise VERSION whenever you change the files.
-const VERSION = 'v4';
+const VERSION = 'v5';
 const SHELL_CACHE = `meal-prep-shell-${VERSION}`;
 
 const SHELL = [
